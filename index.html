@@ -1206,7 +1206,7 @@
                     <option value="periods">Periods</option>
                   </select>
                 </label>
-                <label>PIN<input id="staffPinPreview" readonly placeholder="Generated automatically"></label>
+                <label>4-digit PIN (optional)<input id="staffPin" type="text" inputmode="numeric" pattern="[0-9]{4}" autocomplete="off" title="Enter exactly four digits." placeholder="Auto-generate if blank"></label>
                 <button class="blue" type="submit" id="staffSubmit">Add Staff</button>
                 <button class="outline" type="button" id="staffCancel">Cancel Edit</button>
               </form>
@@ -1390,6 +1390,10 @@
       setDoc,
       updateDoc,
       deleteDoc,
+      getDocsFromServer,
+      query,
+      where,
+      runTransaction,
       onSnapshot,
       writeBatch,
       serverTimestamp
@@ -1859,13 +1863,67 @@
       return staffGroupIds(person).some((groupId) => isClockedIn(person.id, groupId));
     }
 
-    function generatePin(excludeStaffId = "") {
-      const used = new Set(state.staff.filter((person) => person.id !== excludeStaffId).map((person) => String(person.pin || "")));
+    function generatePin() {
+      const used = new Set(state.staff.map((person) => String(person.pin ?? "")));
       for (let attempts = 0; attempts < 1000; attempts += 1) {
         const pin = String(Math.floor(1000 + Math.random() * 9000));
         if (!used.has(pin)) return pin;
       }
       throw new Error("Unable to generate a unique PIN. Too many active PINs exist.");
+    }
+
+    async function saveStaffPin(person, pin, changes, button, expectedPin = String(person?.pin ?? "")) {
+      const actor = state.hrUser;
+      if (button.disabled || actor?.role !== "director" || actor.active === false) return false;
+      if (!state.loaded.staff || state.staffMergeRunning) {
+        alert("The staff list is still updating. Please try again shortly.");
+        return false;
+      }
+      if (!/^[0-9]{4}$/.test(pin)) {
+        alert("Enter exactly four digits for the PIN.");
+        return false;
+      }
+      const taken = "That PIN is already assigned. Choose another four-digit PIN.";
+      if (state.staff.some((other) => other.id !== person?.id && String(other.pin) === pin)) {
+        alert(taken);
+        return false;
+      }
+      const staff = collection(state.db, "staff");
+      const ref = person ? doc(staff, person.id) : doc(staff);
+      const revision = doc(state.db, "settings", "staffPinRevision");
+      const label = button.textContent;
+      button.disabled = true;
+      button.textContent = "Saving...";
+      try {
+        await runTransaction(state.db, async (tx) => {
+          // Serialize PIN assignments so a concurrent save retries the server lookup.
+          await tx.get(revision);
+          const director = (await tx.get(doc(state.db, "users", actor.id))).data();
+          if (director?.role !== "director" || director.active === false || state.hrUser?.id !== actor.id) {
+            throw new Error("director-required");
+          }
+          if (person) {
+            const current = await tx.get(ref);
+            if (!current.exists() || String(current.data().pin ?? "") !== expectedPin) throw new Error("staff-changed");
+          }
+          const matches = await getDocsFromServer(query(staff, where("pin", "in", [pin, Number(pin)])));
+          if (matches.docs.some((match) => match.id !== ref.id)) throw new Error("pin-taken");
+          const data = { ...changes, pin, updatedAt: serverTimestamp() };
+          if (person) tx.update(ref, data);
+          else tx.set(ref, { ...data, createdAt: serverTimestamp() });
+          tx.set(revision, { updatedAt: serverTimestamp() });
+        });
+        return true;
+      } catch (error) {
+        if (error.message === "pin-taken") alert(taken);
+        else if (error.message === "staff-changed") alert("This staff record changed. Reopen it before setting the PIN.");
+        else if (error.message === "director-required") alert("Sign in as an active director to set a PIN.");
+        else alert("Could not save the PIN. Check your connection and try again.");
+        return false;
+      } finally {
+        button.disabled = false;
+        button.textContent = label;
+      }
     }
 
     function clearWorkerResetTimer() {
@@ -1996,7 +2054,7 @@
         <form id="staffEditForm" class="form-grid">
           <input type="hidden" id="staffEditId" value="${esc(person.id)}">
           <label>Name<input id="staffEditName" value="${esc(person.name || "")}" required></label>
-          <label>PIN<input value="${esc(person.pin || "Missing")}" readonly></label>
+          <label>4-digit PIN<input id="staffEditPin" type="text" inputmode="numeric" pattern="[0-9]{4}" autocomplete="off" title="Enter exactly four digits." value="${esc(person.pin ?? "")}" required></label>
           <div class="full">
             <label>Groups</label>
             <p class="small">Choose every division this staff member belongs to.</p>
@@ -2044,16 +2102,24 @@
         alert("Choose at least one group for this staff member.");
         return;
       }
-      await updateDoc(doc(state.db, "staff", id), {
-        name,
-        groupId: groupIds[0],
-        groupIds,
-        active: $("staffEditActive").value === "true",
-        ptoAllowance: numberValue($("staffEditPtoAllowance").value),
-        ptoUnit: $("staffEditPtoUnit").value,
-        updatedAt: serverTimestamp()
-      });
-      closeModal();
+      const form = $("staffEditForm");
+      const pin = $("staffEditPin");
+      const changes = {};
+      if (name !== $("staffEditName").defaultValue) changes.name = name;
+      if ([...form.querySelectorAll("[name='staffEditGroup']")].some((box) => box.checked !== box.defaultChecked)) {
+        Object.assign(changes, { groupId: groupIds[0], groupIds });
+      }
+      if (!$("staffEditActive").selectedOptions[0].defaultSelected) changes.active = $("staffEditActive").value === "true";
+      if ($("staffEditPtoAllowance").value !== $("staffEditPtoAllowance").defaultValue) {
+        changes.ptoAllowance = numberValue($("staffEditPtoAllowance").value);
+      }
+      if (!$("staffEditPtoUnit").selectedOptions[0].defaultSelected) changes.ptoUnit = $("staffEditPtoUnit").value;
+      if (pin.value !== pin.defaultValue) {
+        if (!await saveStaffPin(person, pin.value, changes, $("saveStaffEditBtn"), pin.defaultValue)) return;
+      } else if (Object.keys(changes).length) {
+        await updateDoc(doc(state.db, "staff", id), { ...changes, updatedAt: serverTimestamp() });
+      }
+      if (form === $("staffEditForm")) closeModal();
     }
 
     function updateAddPtoPreview() {
@@ -3595,7 +3661,7 @@
       $("staffActive").value = "true";
       $("staffPtoAllowance").value = "";
       $("staffPtoUnit").value = "auto";
-      $("staffPinPreview").value = "";
+      $("staffPin").value = "";
       $("staffSubmit").textContent = "Add Staff";
     }
 
@@ -3731,6 +3797,10 @@
         return;
       }
       const pinMatches = state.staff.filter((staff) => staff.active !== false && String(staff.pin) === pin);
+      if (new Set(pinMatches.map((staff) => normalizedStaffName(staff.name))).size > 1) {
+        showWorkerLogin("This PIN matches multiple staff members. Please contact HR.", "warning");
+        return;
+      }
       const matchedPerson = pinMatches.length ? chooseStaffMergeTarget(pinMatches) : null;
       const samePersonProfiles = matchedPerson
         ? state.staff.filter((staff) => staff.active !== false && normalizedStaffName(staff.name) === normalizedStaffName(matchedPerson.name))
@@ -3893,6 +3963,8 @@
       if (target.id === "exportDivisionStaffPdfBtn") exportDivisionStaffPdfs();
       if (target.dataset.adminTab) setAdminTab(target.dataset.adminTab);
       if (target.id === "adminLogoutBtn") {
+        resetStaffForm();
+        closeModal();
         state.hrUser = null;
         $("adminApp").classList.add("hidden");
         $("adminLogin").classList.remove("hidden");
@@ -3903,7 +3975,7 @@
           openModal(
             "Edit Staff Member",
             staffEditForm(person),
-            `<button class="outline" id="modalCancel">Cancel</button><button class="blue" id="saveStaffEditBtn">Save Changes</button>`
+            `<button class="outline" id="modalCancel">Cancel</button><button class="blue" id="saveStaffEditBtn" type="submit" form="staffEditForm">Save Changes</button>`
           );
         }
       }
@@ -3912,10 +3984,11 @@
         if (person) openAddPtoModal(person);
       }
       if (target.id === "savePtoAllowanceBtn") await saveAddedPtoAllowance();
-      if (target.id === "saveStaffEditBtn") await saveStaffFromModal();
-      if (target.dataset.pinStaff) {
+      if (target.dataset.pinStaff && state.hrUser?.role === "director") {
         const person = state.staff.find((item) => item.id === target.dataset.pinStaff);
-        await updateDoc(doc(state.db, "staff", person.id), { pin: generatePin(person.id), updatedAt: serverTimestamp() });
+        if (person && confirm(`Replace ${person.name}'s current PIN with a random PIN?`)) {
+          await saveStaffPin(person, generatePin(), {}, target);
+        }
       }
       if (target.dataset.toggleStaff) {
         const person = state.staff.find((item) => item.id === target.dataset.toggleStaff);
@@ -4050,26 +4123,21 @@
         ptoUnit: $("staffPtoUnit").value,
         updatedAt: serverTimestamp()
       };
-      if (id) {
-        await updateDoc(doc(state.db, "staff", id), payload);
-      } else {
-        const existing = state.staff.find((person) => normalizedStaffName(person.name) === normalizedStaffName(name));
-        if (existing) {
-          const mergedGroupIds = [...new Set([...staffGroupIds(existing), ...groupIds])];
-          await updateDoc(doc(state.db, "staff", existing.id), {
-            ...payload,
-            groupId: mergedGroupIds[0] || "other",
-            groupIds: mergedGroupIds.length ? mergedGroupIds : ["other"],
-            active: payload.active || existing.active !== false
-          });
-        } else {
-          await addDoc(collection(state.db, "staff"), {
-            ...payload,
-            pin: generatePin(),
-            createdAt: serverTimestamp()
-          });
+      const pin = $("staffPin").value;
+      const existing = state.staff.find((person) => id ? person.id === id : normalizedStaffName(person.name) === normalizedStaffName(name));
+      if (existing) {
+        if (pin && pin !== String(existing.pin ?? "")) {
+          alert("This staff member already exists. Use Edit on their row to change their PIN.");
+          return;
         }
-      }
+        const mergedGroupIds = [...new Set([...staffGroupIds(existing), ...groupIds])];
+        await updateDoc(doc(state.db, "staff", existing.id), {
+          ...payload,
+          groupId: mergedGroupIds[0] || "other",
+          groupIds: mergedGroupIds.length ? mergedGroupIds : ["other"],
+          active: payload.active || existing.active !== false
+        });
+      } else if (!await saveStaffPin(null, pin || generatePin(), payload, $("staffSubmit"))) return;
       resetStaffForm();
     });
 
