@@ -1161,6 +1161,7 @@
           </nav>
 
           <div class="panel">
+            <div class="status-line hidden" role="status" id="historyStatus"></div>
             <section class="admin-section active" id="dashboardSection">
               <div class="section-head">
                 <div>
@@ -1391,6 +1392,7 @@
       updateDoc,
       deleteDoc,
       getDocsFromServer,
+      getCountFromServer,
       query,
       where,
       runTransaction,
@@ -1472,6 +1474,9 @@
       staff: [],
       users: [],
       logs: [],
+      todayLogs: [],
+      logDate: "",
+      monthCount: null,
       ptoEntries: [],
       reviews: [],
       notifications: [],
@@ -1753,7 +1758,7 @@
     }
 
     async function mergeDuplicateStaffProfiles() {
-      if (state.hrUser?.role !== "director" || !state.loaded.staff || !state.loaded.logs || state.staffMergeRunning || state.staffMergeComplete) return;
+      if (state.hrUser?.role !== "director" || !state.loaded.staff || state.staffMergeRunning || state.staffMergeComplete) return;
 
       const byName = new Map();
       state.staff.forEach((person) => {
@@ -1766,6 +1771,10 @@
       const duplicateSets = [...byName.values()].filter((people) => people.length > 1);
       if (!duplicateSets.length) {
         state.staffMergeComplete = true;
+        return;
+      }
+      if (!state.loaded.logs) {
+        if (!state.historyError) loadHistory();
         return;
       }
 
@@ -1849,7 +1858,7 @@
     }
 
     function latestLogFor(staffId, date = todayKey(), groupId = "") {
-      return state.logs
+      return (state.loaded.logs ? state.logs : state.todayLogs)
         .filter((log) => log.staffId === staffId && log.dateKey === date)
         .filter((log) => !groupId || (log.groupId || "other") === groupId)
         .sort((a, b) => (b.localMs || 0) - (a.localMs || 0))[0];
@@ -1872,6 +1881,17 @@
       throw new Error("Unable to generate a unique PIN. Too many active PINs exist.");
     }
 
+    function databaseFailure(error) {
+      const code = String(error.code || "").replace(/^firestore\//, "");
+      if (code === "resource-exhausted" || /quota exceeded/i.test(error.message)) {
+        return "Firestore has reached a usage limit. Please retry after the limit resets.";
+      }
+      if (code === "permission-denied") return "Firestore denied access. Please ask the administrator to check database permissions.";
+      if (code === "unavailable" || code === "deadline-exceeded") return "The database is unavailable. Check your connection and try again.";
+      if (code === "aborted" || code === "failed-precondition") return "The data changed. Refresh the page and try again.";
+      return "Please retry or contact the administrator" + (/^[a-z-]+$/.test(code) ? " (" + code + ")." : ".");
+    }
+
     async function saveStaffPin(person, pin, changes, button, expectedPin = String(person?.pin ?? "")) {
       const actor = state.hrUser;
       if (button.disabled || actor?.role !== "director" || actor.active === false) return false;
@@ -1890,14 +1910,14 @@
       }
       const staff = collection(state.db, "staff");
       const ref = person ? doc(staff, person.id) : doc(staff);
-      const revision = doc(state.db, "settings", "staffPinRevision");
+      const appSettings = doc(state.db, "settings", "app");
       const label = button.textContent;
       button.disabled = true;
       button.textContent = "Saving...";
       try {
         await runTransaction(state.db, async (tx) => {
           // Serialize PIN assignments so a concurrent save retries the server lookup.
-          await tx.get(revision);
+          await tx.get(appSettings);
           const director = (await tx.get(doc(state.db, "users", actor.id))).data();
           if (director?.role !== "director" || director.active === false || state.hrUser?.id !== actor.id) {
             throw new Error("director-required");
@@ -1911,14 +1931,14 @@
           const data = { ...changes, pin, updatedAt: serverTimestamp() };
           if (person) tx.update(ref, data);
           else tx.set(ref, { ...data, createdAt: serverTimestamp() });
-          tx.set(revision, { updatedAt: serverTimestamp() });
+          tx.set(appSettings, { updatedAt: serverTimestamp() }, { merge: true });
         });
         return true;
       } catch (error) {
         if (error.message === "pin-taken") alert(taken);
         else if (error.message === "staff-changed") alert("This staff record changed. Reopen it before setting the PIN.");
         else if (error.message === "director-required") alert("Sign in as an active director to set a PIN.");
-        else alert("Could not save the PIN. Check your connection and try again.");
+        else alert("Could not save the PIN. " + databaseFailure(error));
         return false;
       } finally {
         button.disabled = false;
@@ -2284,22 +2304,33 @@
       if (!state.hrUser) return;
       applyRoleVisibility();
       void mergeDuplicateStaffProfiles();
+      const waiting = (historyTabs.includes(state.activeAdminTab) && !historyReady())
+        || (state.activeAdminTab === "settings" && !state.loaded.settings);
+      $("historyStatus").classList.toggle("hidden", !waiting);
+      if (waiting) {
+        $(state.activeAdminTab + "Section").classList.remove("active");
+        $("historyStatus").textContent = state.historyError || "Loading records...";
+      }
       renderDashboard();
       renderStaffControls();
       renderStaffRows();
       renderUserRows();
       renderRecordFilters();
-      renderLogRows();
-      renderTimecardStaffOptions();
-      renderReviews();
+      if (historyReady()) {
+        renderLogRows();
+        renderTimecardStaffOptions();
+        renderReviews();
+      }
       renderSettings();
     }
 
     function renderDashboard() {
       const groups = visibleGroupIds();
       const people = visibleStaff({ includeInactive: false });
-      const month = $("reviewMonth").value || monthKey();
-      const visibleLogs = filteredLogs({ monthKey: month, skipType: true, skipStaff: true, skipGroup: true });
+      const month = monthKey();
+      const recordCount = state.loaded.logs
+        ? filteredLogs({ monthKey: month, skipType: true, skipStaff: true, skipGroup: true }).length
+        : state.monthCount ?? "...";
       const clockedIn = people.filter((person) => isClockedInAnyGroup(person)).length;
       const supervisors = state.users.filter((user) => supervisedGroupIds(user).length && user.active !== false);
       const expectedReviews = state.hrUser.role === "director"
@@ -2317,7 +2348,7 @@
       $("metrics").innerHTML = `
         <div class="metric"><span class="small">Visible Active Staff</span><strong>${people.length}</strong></div>
         <div class="metric"><span class="small">Clocked In Now</span><strong>${clockedIn}</strong></div>
-        <div class="metric"><span class="small">Records This Month</span><strong>${visibleLogs.length}</strong></div>
+        <div class="metric"><span class="small">Records This Month</span><strong>${recordCount}</strong></div>
         <div class="metric"><span class="small">Monthly Reports</span><strong>${completedReviews}/${expectedReviews || 0}</strong></div>
       `;
 
@@ -3648,6 +3679,7 @@
 
     function setAdminTab(tab) {
       state.activeAdminTab = tab;
+      if (historyTabs.includes(tab)) loadHistory();
       document.querySelectorAll("[data-admin-tab]").forEach((button) => button.classList.toggle("active", button.dataset.adminTab === tab));
       document.querySelectorAll(".admin-section").forEach((section) => section.classList.remove("active"));
       $(`${tab}Section`).classList.add("active");
@@ -3715,23 +3747,104 @@
       if (visibleGroups.includes(current)) $("recordGroupEdit").value = current;
     }
 
-    async function ensureDefaults() {
-      await setDoc(doc(state.db, "settings", "app"), {
-        appName: "Staff Time Clock",
-        groupIds: GROUPS.map((group) => group.id),
-        updatedAt: serverTimestamp()
-      }, { merge: true });
+    const historyTabs = ["records", "timecards", "reviews"];
+    const historyReady = () => state.loaded.logs && state.loaded.ptoEntries && state.loaded.settings;
+    const subscriptions = new Map();
+
+    function loadHistory() {
+      if (!state.db || !state.hrUser) return;
+      listenToCollection("logs", "clockLogs");
+      listenToCollection("ptoEntries", "ptoEntries");
     }
 
-    function listenToCollection(key, collectionName) {
-      onSnapshot(collection(state.db, collectionName), (snapshot) => {
-        state[key] = snapshot.docs.map((document) => ({ id: document.id, ...document.data() }));
+    function listenToCollection(key, collectionName, source = collection(state.db, collectionName)) {
+      if (subscriptions.has(key)) return;
+      const unsubscribe = onSnapshot(source, { includeMetadataChanges: true }, (snapshot) => {
+        // A cached subset of today's punches is not a complete attendance history.
+        if (!state.loaded[key] && snapshot.metadata.fromCache) return;
+        if (state.loaded[key] && !snapshot.docChanges().length) return;
+        state[key] = snapshot.docs.map((document) => ({ ...document.data(), id: document.id }));
         if (key === "users" && state.hrUser) {
           state.hrUser = state.users.find((user) => user.id === state.hrUser.id) || state.hrUser;
         }
         state.loaded[key] = true;
+        if (key === "logs") {
+          subscriptions.get("todayLogs")?.();
+          subscriptions.delete("todayLogs");
+          state.loaded.todayLogs = false;
+        }
+        if (key === "todayLogs" && state.hrUser && state.monthCount !== null) void loadDashboardCount();
         renderAll();
-      }, (error) => alert(`Firestore error in ${collectionName}: ${error.message}`));
+      }, (error) => {
+        state.loaded[key] = false;
+        subscriptions.delete(key);
+        const message = "Could not load " + collectionName + ". " + databaseFailure(error);
+        if (key === "logs" || key === "ptoEntries") {
+          state.historyError = message;
+          if (key === "logs") listenToday();
+        }
+        renderAll();
+        alert(message);
+      });
+      subscriptions.set(key, unsubscribe);
+    }
+
+    function listenToday() {
+      if (state.loaded.logs || (state.logDate === todayKey() && subscriptions.has("todayLogs"))) return;
+      subscriptions.get("todayLogs")?.();
+      subscriptions.delete("todayLogs");
+      state.loaded.todayLogs = false;
+      state.logDate = todayKey();
+      listenToCollection("todayLogs", "clockLogs",
+        query(collection(state.db, "clockLogs"), where("dateKey", "==", state.logDate)));
+    }
+
+    async function loadDashboardCount() {
+      const user = state.hrUser;
+      if (!user || state.loaded.logs) return;
+      const filters = [where("monthKey", "==", monthKey())];
+      if (user.role !== "director") {
+        if (!visibleGroupIds().length) return;
+        filters.push(where("groupId", "in", visibleGroupIds()));
+      }
+      try {
+        const result = await getCountFromServer(query(collection(state.db, "clockLogs"), ...filters));
+        if (state.hrUser?.id !== user.id) return;
+        state.monthCount = result.data().count;
+      } catch {
+        if (state.hrUser?.id !== user.id) return;
+        state.monthCount = "Unavailable";
+      }
+      renderDashboard();
+    }
+
+    function startPortal() {
+      state.historyError = "";
+      subscriptions.set("settings", onSnapshot(doc(state.db, "settings", "app"), { includeMetadataChanges: true }, (snapshot) => {
+        if (!state.loaded.settings && snapshot.metadata.fromCache) return;
+        state.settings = snapshot.exists() ? snapshot.data() : {};
+        state.loaded.settings = true;
+        renderAll();
+      }, (error) => {
+        state.loaded.settings = false;
+        state.historyError = "Could not load calendars. " + databaseFailure(error);
+        renderAll();
+        alert(state.historyError);
+      }));
+      listenToCollection("reviews", "monthlyReviews");
+      if (state.hrUser.role === "director") listenToCollection("notifications", "notifications");
+      void loadDashboardCount();
+    }
+
+    function stopPortal() {
+      for (const key of ["settings", "logs", "reviews", "notifications", "ptoEntries"]) {
+        subscriptions.get(key)?.();
+        subscriptions.delete(key);
+        state.loaded[key] = false;
+        state[key] = key === "settings" ? {} : [];
+      }
+      state.monthCount = null;
+      listenToday();
     }
 
     function renderAll() {
@@ -3747,17 +3860,11 @@
 
       state.configured = true;
       state.db = getFirestore(initializeApp(firebaseConfig));
-      await ensureDefaults();
-      onSnapshot(doc(state.db, "settings", "app"), (snapshot) => {
-        state.settings = snapshot.exists() ? snapshot.data() : {};
-        renderAll();
-      });
       listenToCollection("staff", "staff");
-      listenToCollection("users", "users");
-      listenToCollection("logs", "clockLogs");
-      listenToCollection("ptoEntries", "ptoEntries");
-      listenToCollection("reviews", "monthlyReviews");
-      listenToCollection("notifications", "notifications");
+      listenToday();
+      setInterval(() => {
+        if (!state.loaded.logs && !state.loaded.todayLogs || state.logDate !== todayKey()) listenToday();
+      }, 60000);
       renderStaffGroupChecks(["preschool"]);
       renderGroupSelect("recordGroup", { visibleOnly: true, placeholder: "All Visible Groups" });
       resetUserForm();
@@ -3790,6 +3897,13 @@
     }
 
     async function workerLogin() {
+      if (state.db) {
+        listenToday();
+        if (!state.loaded.staff || !(state.loaded.logs || state.loaded.todayLogs)) {
+          showWorkerLogin("Waiting for current clock records. Please try again shortly.", "warning");
+          return;
+        }
+      }
       const pin = $("pinInput").value.replace(/\D/g, "");
       if (pin.length !== 4) {
         $("workerStatus").textContent = "Enter a valid four-digit PIN.";
@@ -3830,6 +3944,11 @@
       const worker = state.worker;
       const groupId = state.selectedWorkerGroupId || primaryStaffGroupId(worker);
       if (!worker || state.clockSaving || !groupId) return;
+      if (!state.loaded.logs && (!state.loaded.todayLogs || state.logDate !== todayKey())) {
+        listenToday();
+        showWorkerLogin("Waiting for current clock records. Please try again shortly.", "warning");
+        return;
+      }
       state.clockSaving = true;
       $("clockInBtn").disabled = true;
       $("clockOutBtn").disabled = true;
@@ -3952,7 +4071,10 @@
       if (!target) return;
 
       if (target.id === "workerViewBtn") showView(state.configured ? "worker" : "setup");
-      if (target.id === "adminViewBtn") showView(state.configured ? "admin" : "setup");
+      if (target.id === "adminViewBtn") {
+        if (state.db) listenToCollection("users", "users");
+        showView(state.configured ? "admin" : "setup");
+      }
       if (target.id === "clockInBtn") await clock("in");
       if (target.id === "clockOutBtn") await clock("out");
       if (target.id === "groupBackBtn") showWorkerLogin();
@@ -3966,6 +4088,7 @@
         resetStaffForm();
         closeModal();
         state.hrUser = null;
+        stopPortal();
         $("adminApp").classList.add("hidden");
         $("adminLogin").classList.remove("hidden");
       }
@@ -4052,7 +4175,11 @@
         });
       }
       if (target.dataset.viewReport) {
-        openMonthlyReport(state.reviews.find((review) => review.id === target.dataset.viewReport));
+        const report = state.reviews.find((review) => review.id === target.dataset.viewReport);
+        if (!historyReady() && report?.staffReports?.some((row) => row.ptoAnnualUsed == null)) {
+          loadHistory();
+          alert("Loading older PTO records. Please reopen the report shortly.");
+        } else openMonthlyReport(report);
       }
       if (target.dataset.confirmReview) await confirmMonthlyReview(target.dataset.confirmReview);
       if (target.dataset.readNotice) {
@@ -4089,11 +4216,16 @@
     });
 
     $("adminLoginBtn").addEventListener("click", async () => {
+      if (!state.loaded.users) {
+        alert("HR accounts are still loading. Please try again shortly.");
+        return;
+      }
       const username = normalizeUsername($("adminUsernameInput").value);
       const passwordHash = await sha256($("adminPasswordInput").value);
       const user = state.users.find((item) => item.username === username && item.active !== false);
       if (user && user.passwordHash === passwordHash) {
         state.hrUser = user;
+        startPortal();
         $("adminLogin").classList.add("hidden");
         $("adminApp").classList.remove("hidden");
         $("adminUsernameInput").value = "";
